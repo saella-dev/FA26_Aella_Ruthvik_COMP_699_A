@@ -1,22 +1,17 @@
 {% extends "base.html" %}
-{% block title %}{{ fragment.title }}{% endblock %}
+{% block title %}{{ fragment.title }} · Fragment record{% endblock %}
 {% block content %}
-<a class="back-link" href="{{ url_for('fragments.index') }}">← Back to fragments</a>
-<div class="detail-layout">
-  <div class="detail-image">
-    <img src="{{ url_for('fragments.uploaded_file', filename=fragment.image_filename) }}"
-         alt="Manuscript page for {{ fragment.title }}">
-  </div>
-  <section class="detail-info">
-    <p class="eyebrow">{{ fragment.fragment_identifier }}</p>
-    <h1>{{ fragment.title }}</h1>
-    <dl>
-      <dt>Page number</dt><dd>{{ fragment.page_number or "Not provided" }}</dd>
-      <dt>Manuscript reference</dt><dd>{{ fragment.manuscript_reference or "Not provided" }}</dd>
-      <dt>Description</dt><dd>{{ fragment.description or "Not provided" }}</dd>
-      <dt>Transcribed text</dt><dd class="transcription">{{ fragment.transcription or "Not provided" }}</dd>
-      <dt>Added</dt><dd>{{ fragment.created_at }}</dd>
-    </dl>
-  </section>
-</div>
+<a class="back-link" href="{{ url_for('fragments.index') }}">← Collection</a>
+<section class="detail-heading"><div><span class="tag {{ fragment.fragment_type }}">{{ fragment.fragment_type }}</span><p class="eyebrow">{{ fragment.fragment_identifier }}</p><h1>{{ fragment.title }}</h1><p class="muted">{{ fragment.collection_name or 'Collection not specified' }} · Record #{{ fragment.id }}</p></div>
+<div class="actions"><a class="button secondary" href="{{ url_for('fragments.edit_fragment',fragment_id=fragment.id) }}">Edit record</a><form method="post" action="{{ url_for('fragments.delete_fragment',fragment_id=fragment.id) }}" onsubmit="return confirm('Permanently delete this fragment and its comparison records?')"><button class="danger" type="submit">Delete</button></form></div></section>
+<div class="detail-layout"><div><div class="detail-image"><img src="{{ url_for('fragments.uploaded_file',filename=fragment.image_filename) }}" alt="Manuscript image for {{ fragment.title }}"></div></div>
+<section class="detail-info panel"><div class="section-heading"><div><p class="eyebrow">CATALOGUE DATA</p><h2>Fragment record</h2></div></div>
+<dl><dt>Identifier</dt><dd>{{ fragment.fragment_identifier }}</dd><dt>Category</dt><dd>{{ fragment.fragment_type|title }}</dd><dt>Collection</dt><dd>{{ fragment.collection_name or 'Not provided' }}</dd><dt>Page / folio</dt><dd>{{ fragment.page_number or 'Not provided' }}</dd><dt>Reference</dt><dd>{{ fragment.manuscript_reference or 'Not provided' }}</dd><dt>Description</dt><dd>{{ fragment.description or 'Not provided' }}</dd><dt>Transcription</dt><dd class="transcription">{{ fragment.transcription or 'Not provided' }}</dd><dt>Created</dt><dd>{{ fragment.created_at }}</dd><dt>Last updated</dt><dd>{{ fragment.updated_at or fragment.created_at }}</dd></dl>
+</section></div>
+<section class="match-workspace"><div class="section-heading"><div><p class="eyebrow">EXPLORATORY ANALYSIS</p><h2>Candidate matching</h2><p class="muted">The baseline compares image edges and available transcription text. Similarity scores are not proof of common origin or a physical join.</p></div><form method="post" action="{{ url_for('fragments.find_matches',fragment_id=fragment.id) }}"><button type="submit">Run comparison</button></form></div>
+{% if matches %}<div class="table-wrap"><table><thead><tr><th>Candidate record</th><th>Visual</th><th>Text</th><th>Combined</th><th>Review decision</th><th>Open</th></tr></thead><tbody>
+{% for m in matches %}<tr><td><strong>{{ m.title }}</strong><br><span class="muted">{{ m.fragment_identifier }}</span></td><td>{{ '%.2f'|format(m.visual_score or 0) }}%</td><td>{% if m.text_score is not none %}{{ '%.2f'|format(m.text_score) }}%{% else %}<span class="muted">Unavailable</span>{% endif %}</td><td><strong>{{ '%.2f'|format(m.score) }}%</strong></td><td><form method="post" action="{{ url_for('fragments.review_match',match_id=m.id) }}" class="review-form"><select name="review_status" aria-label="Review status"><option value="pending" {% if m.review_status=='pending' %}selected{% endif %}>Pending</option><option value="accepted" {% if m.review_status=='accepted' %}selected{% endif %}>Accepted</option><option value="rejected" {% if m.review_status=='rejected' %}selected{% endif %}>Rejected</option></select><input name="review_notes" maxlength="2000" value="{{ m.review_notes or '' }}" placeholder="Reviewer notes"><button class="secondary" type="submit">Save review</button></form></td><td><a href="{{ url_for('fragments.fragment_detail',fragment_id=m.candidate_fragment_id) }}">View record →</a></td></tr>{% endfor %}</tbody></table></div>
+{% else %}<div class="empty-state compact"><h3>No comparison results yet</h3><p>Run a comparison to rank available candidate records.</p></div>{% endif %}
+<div class="method-note"><strong>Method note:</strong> Current baseline uses an edge-based image descriptor and character-sequence text comparison. When both texts exist, the combined score weights visual similarity at 70% and text similarity at 30%. Results need human and subject-matter review.</div>
+</section>
 {% endblock %}
