@@ -1,19 +1,12 @@
-
 import os
 import sqlite3
-
 from flask import current_app, g
-
-
-# ---------------------------------------------------------
-# Database schema
-# ---------------------------------------------------------
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS manuscript_fragments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
-    fragment_identifier TEXT NOT NULL,
+    fragment_identifier TEXT NOT NULL UNIQUE,
     description TEXT,
     page_number TEXT,
     manuscript_reference TEXT,
@@ -21,152 +14,71 @@ CREATE TABLE IF NOT EXISTS manuscript_fragments (
     image_filename TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     fragment_type TEXT NOT NULL DEFAULT 'orphan',
-    collection_name TEXT
+    collection_name TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-
 CREATE TABLE IF NOT EXISTS fragment_matches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_fragment_id INTEGER NOT NULL
-        REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
-    candidate_fragment_id INTEGER NOT NULL
-        REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
+    source_fragment_id INTEGER NOT NULL REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
+    candidate_fragment_id INTEGER NOT NULL REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
     score REAL NOT NULL,
-    method TEXT NOT NULL DEFAULT 'grayscale-edge baseline',
+    visual_score REAL,
+    text_score REAL,
+    method TEXT NOT NULL DEFAULT 'visual-edge + transcription baseline',
+    review_status TEXT NOT NULL DEFAULT 'pending',
+    review_notes TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source_fragment_id, candidate_fragment_id)
 );
-
-CREATE INDEX IF NOT EXISTS idx_fragments_identifier
-ON manuscript_fragments(fragment_identifier);
-
-CREATE INDEX IF NOT EXISTS idx_fragments_type
-ON manuscript_fragments(fragment_type);
-
-CREATE INDEX IF NOT EXISTS idx_fragments_collection
-ON manuscript_fragments(collection_name);
-
-CREATE INDEX IF NOT EXISTS idx_matches_source
-ON fragment_matches(source_fragment_id);
-
-CREATE INDEX IF NOT EXISTS idx_matches_candidate
-ON fragment_matches(candidate_fragment_id);
+CREATE INDEX IF NOT EXISTS idx_fragments_type ON manuscript_fragments(fragment_type);
+CREATE INDEX IF NOT EXISTS idx_fragments_collection ON manuscript_fragments(collection_name);
+CREATE INDEX IF NOT EXISTS idx_matches_source_score ON fragment_matches(source_fragment_id, score DESC);
+CREATE INDEX IF NOT EXISTS idx_fragments_created ON manuscript_fragments(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fragments_identifier ON manuscript_fragments(fragment_identifier);
 """
 
-
-# ---------------------------------------------------------
-# Get database connection
-# ---------------------------------------------------------
-
 def get_db():
-    """
-    Get the SQLite connection for the current Flask application context.
-    Reuse the connection during the current request.
-    """
-
     if "db" not in g:
-
-        database_path = current_app.config["DATABASE"]
-
-        # Create the database directory when necessary.
-        database_directory = os.path.dirname(database_path)
-
-        if database_directory:
-            os.makedirs(database_directory, exist_ok=True)
-
-        g.db = sqlite3.connect(
-            database_path,
-            timeout=20
-        )
-
-        # Return database rows as dictionary-like objects.
+        path = current_app.config["DATABASE"]
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        g.db = sqlite3.connect(path, timeout=20)
         g.db.row_factory = sqlite3.Row
-
-        # Enable foreign-key constraints for this connection.
         g.db.execute("PRAGMA foreign_keys = ON")
-
-        # Wait briefly if another connection is writing.
         g.db.execute("PRAGMA busy_timeout = 20000")
-
     return g.db
 
-
-# ---------------------------------------------------------
-# Initialize database and apply migrations
-# ---------------------------------------------------------
-
 def init_db():
-    """
-    Create database tables and safely add missing columns
-    for databases created by earlier versions of the project.
-    """
-
     db = get_db()
-
-    # Create tables and indexes.
     db.executescript(SCHEMA)
-
-    # Read existing manuscript_fragments columns.
-    columns = {
-        row["name"]
-        for row in db.execute(
-            "PRAGMA table_info(manuscript_fragments)"
-        ).fetchall()
+    fragment_cols = {r["name"] for r in db.execute("PRAGMA table_info(manuscript_fragments)")}
+    migrations = {
+        "fragment_type": "ALTER TABLE manuscript_fragments ADD COLUMN fragment_type TEXT NOT NULL DEFAULT 'orphan'",
+        "collection_name": "ALTER TABLE manuscript_fragments ADD COLUMN collection_name TEXT",
+        "updated_at": "ALTER TABLE manuscript_fragments ADD COLUMN updated_at TEXT",
     }
+    for col, sql in migrations.items():
+        if col not in fragment_cols:
+            db.execute(sql)
 
-    # Add fragment_type if it does not exist.
-    if "fragment_type" not in columns:
-
-        db.execute(
-            """
-            ALTER TABLE manuscript_fragments
-            ADD COLUMN fragment_type TEXT NOT NULL DEFAULT 'orphan'
-            """
-        )
-
-    # Add collection_name if it does not exist.
-    if "collection_name" not in columns:
-
-        db.execute(
-            """
-            ALTER TABLE manuscript_fragments
-            ADD COLUMN collection_name TEXT
-            """
-        )
-
+    match_cols = {r["name"] for r in db.execute("PRAGMA table_info(fragment_matches)")}
+    match_migrations = {
+        "visual_score": "ALTER TABLE fragment_matches ADD COLUMN visual_score REAL",
+        "text_score": "ALTER TABLE fragment_matches ADD COLUMN text_score REAL",
+        "review_status": "ALTER TABLE fragment_matches ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending'",
+        "review_notes": "ALTER TABLE fragment_matches ADD COLUMN review_notes TEXT",
+    }
+    for col, sql in match_migrations.items():
+        if col not in match_cols:
+            db.execute(sql)
     db.commit()
 
-
-# ---------------------------------------------------------
-# Close database connection
-# ---------------------------------------------------------
-
-def close_db(error=None):
-    """
-    Close the SQLite connection when the Flask application
-    context ends.
-    """
-
+def close_db(_error=None):
     db = g.pop("db", None)
-
     if db is not None:
         db.close()
 
-
-# ---------------------------------------------------------
-# Register database functions with Flask
-# ---------------------------------------------------------
-
 def init_app(app):
-    """
-    Configure the database location and register cleanup.
-    """
-
-    app.config.setdefault(
-        "DATABASE",
-        os.path.join(
-            app.instance_path,
-            "manuscripts.sqlite3"
-        )
-    )
-
+    app.config.setdefault("DATABASE", os.path.join(app.instance_path, "manuscripts.sqlite3"))
     app.teardown_appcontext(close_db)
