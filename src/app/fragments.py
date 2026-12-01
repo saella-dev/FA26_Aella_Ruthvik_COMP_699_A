@@ -1,585 +1,218 @@
-
+"""Fragment catalogue, comparison, review, and export routes."""
+import csv
+import io
+import math
 import os
 import uuid
-
 from werkzeug.utils import secure_filename
-from flask import (
-    Blueprint,
-    current_app,
-    flash,
-    redirect,
-    render_template,
-    request,
-    url_for,
-    send_from_directory,
-    abort,
-)
-
+from flask import (Blueprint, current_app, flash, redirect, render_template, request,
+                   url_for, send_from_directory, abort, Response, jsonify)
+from PIL import Image, UnidentifiedImageError
 from .database import get_db
-from .matching import similarity
-
+from .matching import similarity, text_similarity, combined_similarity
 
 fragments_bp = Blueprint("fragments", __name__)
+CATEGORIES = ("complete", "paired", "orphan")
 
-# File upload helpers
 def allowed_file(filename):
-    """Check whether the uploaded file has an allowed extension."""
-    return (
-        "." in filename
-        and filename.rsplit(".", 1)[1].lower()
-        in current_app.config["ALLOWED_EXTENSIONS"]
-    )
+    return "." in filename and filename.rsplit(".", 1)[1].lower() in current_app.config["ALLOWED_EXTENSIONS"]
 
-
-def save_uploaded_image(image):
-    """Save an uploaded image and return its generated filename."""
-    safe_filename = secure_filename(image.filename)
-
-    if not safe_filename:
-        raise ValueError("Invalid image filename.")
-
-    filename = f"{uuid.uuid4().hex}_{safe_filename}"
-    upload_path = os.path.join(
-        current_app.config["UPLOAD_FOLDER"],
-        filename
-    )
-
-    image.save(upload_path)
-
-    return filename
-
-# Fragment database helpers
-
-def _fragment_or_404(fragment_id):
-    """Retrieve a fragment or return HTTP 404."""
-    row = get_db().execute(
-        "SELECT * FROM manuscript_fragments WHERE id = ?",
-        (fragment_id,)
-    ).fetchone()
-
-    if row is None:
-        abort(404)
-
+def _fragment_or_404(fid):
+    row = get_db().execute("SELECT * FROM manuscript_fragments WHERE id=?", (fid,)).fetchone()
+    if row is None: abort(404)
     return row
 
-
 def _form_values():
-    """Read and clean fragment form values."""
-    return {
-        key: request.form.get(
-            key,
-            "orphan" if key == "fragment_type" else ""
-        ).strip()
-        for key in [
-            "title",
-            "fragment_identifier",
-            "description",
-            "page_number",
-            "manuscript_reference",
-            "transcription",
-            "fragment_type",
-            "collection_name",
-        ]
-    }
+    keys = ["title", "fragment_identifier", "description", "page_number", "manuscript_reference",
+            "transcription", "fragment_type", "collection_name"]
+    return {k: request.form.get(k, "orphan" if k == "fragment_type" else "").strip() for k in keys}
 
-
-def _validate(form, image=None, required_image=False):
-    """Validate fragment information and uploaded image."""
-
+def _validate(form, image=None, required_image=False, current_id=None):
     if not form["title"] or not form["fragment_identifier"]:
         return "Title and fragment identifier are required."
-
-    if form["fragment_type"] not in (
-        "complete",
-        "paired",
-        "orphan"
-    ):
+    if len(form["title"]) > 200 or len(form["fragment_identifier"]) > 100:
+        return "Title or identifier exceeds the allowed length."
+    if form["fragment_type"] not in CATEGORIES:
         return "Select a valid fragment category."
-
-    if required_image and (
-        image is None or not image.filename
-    ):
-        return "Please select a manuscript image."
-
+    duplicate = get_db().execute("SELECT id FROM manuscript_fragments WHERE fragment_identifier=? AND id<>COALESCE(?, -1)",
+                                 (form["fragment_identifier"], current_id)).fetchone()
+    if duplicate: return "A fragment with this identifier already exists."
+    if required_image and (image is None or not image.filename): return "Please select a manuscript image."
     if image and image.filename:
-        if not allowed_file(image.filename):
-            return (
-                "Unsupported image format. Use PNG, JPG, JPEG, "
-                "TIF, TIFF, or WEBP."
-            )
-
+        if not allowed_file(image.filename): return "Unsupported image format. Use PNG, JPG, JPEG, TIF, TIFF, or WEBP."
+        try:
+            image.stream.seek(0)
+            with Image.open(image.stream) as im: im.verify()
+            image.stream.seek(0)
+        except (UnidentifiedImageError, OSError, ValueError):
+            return "The uploaded file is not a valid readable image."
     return None
 
-# Dashboard and search
+def _save_image(image):
+    filename = f"{uuid.uuid4().hex}_{secure_filename(image.filename)}"
+    image.save(os.path.join(current_app.config["UPLOAD_FOLDER"], filename))
+    return filename
 
+def _csv_safe(value):
+    """Prevent spreadsheet formula execution in exported text fields."""
+    if value is None: return ""
+    value = str(value)
+    return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
 
 @fragments_bp.route("/")
 def index():
-    """Display fragments with search and category filtering."""
-
-    query = request.args.get("q", "").strip()
+    q = request.args.get("q", "").strip()[:150]
     kind = request.args.get("type", "").strip()
+    collection = request.args.get("collection", "").strip()[:150]
+    sort = request.args.get("sort", "newest")
+    page = max(1, request.args.get("page", 1, type=int) or 1)
+    per_page = current_app.config.get("PAGE_SIZE", 12)
+    order = {"newest": "created_at DESC, id DESC", "oldest": "created_at ASC, id ASC",
+             "title": "title COLLATE NOCASE ASC", "identifier": "fragment_identifier COLLATE NOCASE ASC"}.get(sort, "created_at DESC, id DESC")
+    where, args = ["1=1"], []
+    if q:
+        p = f"%{q}%"
+        where.append("(title LIKE ? OR fragment_identifier LIKE ? OR page_number LIKE ? OR collection_name LIKE ? OR manuscript_reference LIKE ? OR description LIKE ? OR transcription LIKE ?)")
+        args.extend([p] * 7)
+    if kind in CATEGORIES: where.append("fragment_type=?"); args.append(kind)
+    if collection: where.append("collection_name LIKE ?"); args.append(f"%{collection}%")
+    clause = " AND ".join(where); db = get_db()
+    total = db.execute(f"SELECT COUNT(*) FROM manuscript_fragments WHERE {clause}", args).fetchone()[0]
+    pages = max(1, math.ceil(total / per_page)); page = min(page, pages)
+    rows = db.execute(f"SELECT * FROM manuscript_fragments WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+                       args + [per_page, (page-1)*per_page]).fetchall()
+    stats = {r["fragment_type"]: r["n"] for r in db.execute("SELECT fragment_type,COUNT(*) n FROM manuscript_fragments GROUP BY fragment_type")}
+    total_all = db.execute("SELECT COUNT(*) FROM manuscript_fragments").fetchone()[0]
+    collections = db.execute("SELECT DISTINCT collection_name FROM manuscript_fragments WHERE collection_name IS NOT NULL AND collection_name<>'' ORDER BY collection_name COLLATE NOCASE").fetchall()
+    match_stats = db.execute("SELECT COUNT(*) total, SUM(review_status='pending') pending, SUM(review_status='accepted') accepted, SUM(review_status='rejected') rejected FROM fragment_matches").fetchone()
+    return render_template("fragments/index.html", fragments=rows, query=q, kind=kind, stats=stats,
+        total=total, total_all=total_all, page=page, pages=pages, sort=sort, collection=collection,
+        collections=collections, match_stats=match_stats)
 
-    db = get_db()
-
-    sql = """
-        SELECT *
-        FROM manuscript_fragments
-        WHERE 1 = 1
-    """
-
-    args = []
-
-    if query:
-        pattern = f"%{query}%"
-
-        sql += """
-            AND (
-                title LIKE ?
-                OR fragment_identifier LIKE ?
-                OR page_number LIKE ?
-                OR collection_name LIKE ?
-            )
-        """
-
-        args.extend([
-            pattern,
-            pattern,
-            pattern,
-            pattern,
-        ])
-
-    if kind in ("complete", "paired", "orphan"):
-        sql += " AND fragment_type = ?"
-        args.append(kind)
-
-    rows = db.execute(
-        sql + " ORDER BY created_at DESC, id DESC",
-        args
-    ).fetchall()
-
-    stats = {
-        row["fragment_type"]: row["n"]
-        for row in db.execute(
-            """
-            SELECT fragment_type, COUNT(*) AS n
-            FROM manuscript_fragments
-            GROUP BY fragment_type
-            """
-        ).fetchall()
-    }
-
-    return render_template(
-        "fragments/index.html",
-        fragments=rows,
-        query=query,
-        kind=kind,
-        stats=stats,
-    )
-
-
-# Add a new fragment
-
+@fragments_bp.route("/health")
+def health():
+    try:
+        get_db().execute("SELECT 1")
+        return jsonify(status="ok", database="connected")
+    except Exception:
+        current_app.logger.exception("Health check failed")
+        return jsonify(status="error", database="unavailable"), 503
 
 @fragments_bp.route("/fragments/new", methods=["GET", "POST"])
 def new_fragment():
-
-    if request.method == "GET":
-        return render_template(
-            "fragments/new.html",
-            fragment=None
-        )
-
-    form = _form_values()
-    image = request.files.get("image")
-
-    error = _validate(
-        form,
-        image,
-        required_image=True
-    )
-
+    if request.method == "GET": return render_template("fragments/new.html", fragment=None, editing=False)
+    form, image = _form_values(), request.files.get("image")
+    error = _validate(form, image, required_image=True)
     if error:
-        flash(error, "error")
-
-        return render_template(
-            "fragments/new.html",
-            fragment=form
-        ), 400
-
-    filename = save_uploaded_image(image)
-
+        flash(error, "error"); return render_template("fragments/new.html", fragment=form, editing=False), 400
+    filename = _save_image(image)
     try:
         db = get_db()
-
-        # IMPORTANT:
-        # The values must follow exactly the same order
-        # as the database columns in the INSERT statement.
-
-        db.execute(
-            """
-            INSERT INTO manuscript_fragments (
-                title,
-                fragment_identifier,
-                description,
-                page_number,
-                manuscript_reference,
-                transcription,
-                image_filename,
-                fragment_type,
-                collection_name
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                form["title"],
-                form["fragment_identifier"],
-                form["description"],
-                form["page_number"],
-                form["manuscript_reference"],
-                form["transcription"],
-                filename,
-                form["fragment_type"],
-                form["collection_name"],
-            )
-        )
-
+        db.execute("""INSERT INTO manuscript_fragments (title,fragment_identifier,description,page_number,manuscript_reference,transcription,image_filename,fragment_type,collection_name) VALUES(?,?,?,?,?,?,?,?,?)""",
+            (form["title"], form["fragment_identifier"], form["description"], form["page_number"], form["manuscript_reference"], form["transcription"], filename, form["fragment_type"], form["collection_name"]))
         db.commit()
-
     except Exception:
-        image_path = os.path.join(
-            current_app.config["UPLOAD_FOLDER"],
-            filename
-        )
-
-        if os.path.exists(image_path):
-            os.remove(image_path)
-
+        db.rollback(); path=os.path.join(current_app.config["UPLOAD_FOLDER"], filename)
+        if os.path.exists(path): os.remove(path)
         raise
-
-    flash(
-        "Fragment saved. It is now available for comparison.",
-        "success"
-    )
-
+    flash("Fragment saved successfully.", "success")
     return redirect(url_for("fragments.index"))
-
-
-# Fragment details
 
 @fragments_bp.route("/fragments/<int:fragment_id>")
 def fragment_detail(fragment_id):
+    fragment = _fragment_or_404(fragment_id); db=get_db()
+    matches = db.execute("""SELECT m.*, f.title, f.fragment_identifier, f.image_filename, f.fragment_type FROM fragment_matches m JOIN manuscript_fragments f ON f.id=m.candidate_fragment_id WHERE m.source_fragment_id=? ORDER BY m.score DESC""", (fragment_id,)).fetchall()
+    return render_template("fragments/detail.html", fragment=fragment, matches=matches)
 
-    fragment = _fragment_or_404(fragment_id)
-
-    matches = get_db().execute(
-        """
-        SELECT
-            m.*,
-            f.title,
-            f.fragment_identifier,
-            f.image_filename,
-            f.fragment_type
-        FROM fragment_matches m
-        JOIN manuscript_fragments f
-            ON f.id = m.candidate_fragment_id
-        WHERE m.source_fragment_id = ?
-        ORDER BY m.score DESC
-        """,
-        (fragment_id,)
-    ).fetchall()
-
-    return render_template(
-        "fragments/detail.html",
-        fragment=fragment,
-        matches=matches
-    )
-
-# Edit an existing fragment
-
-
-@fragments_bp.route(
-    "/fragments/<int:fragment_id>/edit",
-    methods=["GET", "POST"]
-)
+@fragments_bp.route("/fragments/<int:fragment_id>/edit", methods=["GET", "POST"])
 def edit_fragment(fragment_id):
-
-    fragment = _fragment_or_404(fragment_id)
-
-    if request.method == "GET":
-        return render_template(
-            "fragments/new.html",
-            fragment=fragment,
-            editing=True
-        )
-
-    form = _form_values()
-    image = request.files.get("image")
-
-    error = _validate(form, image)
-
+    fragment=_fragment_or_404(fragment_id)
+    if request.method == "GET": return render_template("fragments/new.html", fragment=fragment, editing=True)
+    form,image=_form_values(),request.files.get("image"); error=_validate(form,image,current_id=fragment_id)
     if error:
-        flash(error, "error")
-
-        return render_template(
-            "fragments/new.html",
-            fragment=form,
-            editing=True
-        ), 400
-
-    db = get_db()
-
-    # Prepare values in the exact database column order.
-    fields = (
-        form["title"],
-        form["fragment_identifier"],
-        form["description"],
-        form["page_number"],
-        form["manuscript_reference"],
-        form["transcription"],
-        form["fragment_type"],
-        form["collection_name"],
-    )
-
-    if image and image.filename:
-
-        new_filename = save_uploaded_image(image)
-
-        try:
-            db.execute(
-                """
-                UPDATE manuscript_fragments
-                SET
-                    title = ?,
-                    fragment_identifier = ?,
-                    description = ?,
-                    page_number = ?,
-                    manuscript_reference = ?,
-                    transcription = ?,
-                    fragment_type = ?,
-                    collection_name = ?,
-                    image_filename = ?
-                WHERE id = ?
-                """,
-                fields + (new_filename, fragment_id)
-            )
-
-            db.commit()
-
-        except Exception:
-            new_path = os.path.join(
-                current_app.config["UPLOAD_FOLDER"],
-                new_filename
-            )
-
-            if os.path.exists(new_path):
-                os.remove(new_path)
-
-            raise
-
-        # Remove the previous image after the new one is saved.
-        old_path = os.path.join(
-            current_app.config["UPLOAD_FOLDER"],
-            fragment["image_filename"]
-        )
-
-        if os.path.exists(old_path):
-            os.remove(old_path)
-
-    else:
-
-        db.execute(
-            """
-            UPDATE manuscript_fragments
-            SET
-                title = ?,
-                fragment_identifier = ?,
-                description = ?,
-                page_number = ?,
-                manuscript_reference = ?,
-                transcription = ?,
-                fragment_type = ?,
-                collection_name = ?
-            WHERE id = ?
-            """,
-            fields + (fragment_id,)
-        )
-
+        flash(error,"error"); return render_template("fragments/new.html", fragment={**form, "image_filename":fragment["image_filename"]}, editing=True),400
+    db=get_db(); old_filename=fragment["image_filename"]; new_filename=None
+    if image and image.filename: new_filename=_save_image(image)
+    try:
+        fields=(form["title"],form["fragment_identifier"],form["description"],form["page_number"],form["manuscript_reference"],form["transcription"],form["fragment_type"],form["collection_name"])
+        if new_filename:
+            db.execute("""UPDATE manuscript_fragments SET title=?,fragment_identifier=?,description=?,page_number=?,manuscript_reference=?,transcription=?,fragment_type=?,collection_name=?,image_filename=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""", fields+(new_filename,fragment_id))
+        else:
+            db.execute("""UPDATE manuscript_fragments SET title=?,fragment_identifier=?,description=?,page_number=?,manuscript_reference=?,transcription=?,fragment_type=?,collection_name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""", fields+(fragment_id,))
         db.commit()
+    except Exception:
+        db.rollback()
+        if new_filename:
+            new_path=os.path.join(current_app.config["UPLOAD_FOLDER"],new_filename)
+            if os.path.exists(new_path): os.remove(new_path)
+        raise
+    if new_filename:
+        old_path=os.path.join(current_app.config["UPLOAD_FOLDER"],old_filename)
+        if os.path.exists(old_path): os.remove(old_path)
+    flash("Fragment details updated.","success")
+    return redirect(url_for("fragments.fragment_detail",fragment_id=fragment_id))
 
-    flash(
-        "Fragment details updated.",
-        "success"
-    )
-
-    return redirect(
-        url_for(
-            "fragments.fragment_detail",
-            fragment_id=fragment_id
-        )
-    )
-
-# Delete a fragment
-
-
-@fragments_bp.route(
-    "/fragments/<int:fragment_id>/delete",
-    methods=["POST"]
-)
+@fragments_bp.route("/fragments/<int:fragment_id>/delete", methods=["POST"])
 def delete_fragment(fragment_id):
-
-    fragment = _fragment_or_404(fragment_id)
-
-    db = get_db()
-
-    db.execute(
-        "DELETE FROM manuscript_fragments WHERE id = ?",
-        (fragment_id,)
-    )
-
-    db.commit()
-
-    image_path = os.path.join(
-        current_app.config["UPLOAD_FOLDER"],
-        fragment["image_filename"]
-    )
-
-    if os.path.exists(image_path):
-        os.remove(image_path)
-
-    flash(
-        "Fragment deleted.",
-        "success"
-    )
-
+    row=_fragment_or_404(fragment_id); db=get_db()
+    db.execute("DELETE FROM manuscript_fragments WHERE id=?",(fragment_id,)); db.commit()
+    path=os.path.join(current_app.config["UPLOAD_FOLDER"],row["image_filename"])
+    if os.path.exists(path): os.remove(path)
+    flash("Fragment and its saved comparison records were deleted.","success")
     return redirect(url_for("fragments.index"))
 
-
-# Candidate matching
-
-@fragments_bp.route(
-    "/fragments/<int:fragment_id>/match",
-    methods=["POST"]
-)
+@fragments_bp.route("/fragments/<int:fragment_id>/match", methods=["POST"])
 def find_matches(fragment_id):
-
-    source = _fragment_or_404(fragment_id)
-
-    db = get_db()
-
-    source_path = os.path.join(
-        current_app.config["UPLOAD_FOLDER"],
-        source["image_filename"]
-    )
-
+    source=_fragment_or_404(fragment_id); db=get_db(); folder=current_app.config["UPLOAD_FOLDER"]
+    source_path=os.path.join(folder,source["image_filename"])
     if not os.path.isfile(source_path):
-        flash(
-            "The source fragment image could not be found.",
-            "error"
-        )
-
-        return redirect(
-            url_for(
-                "fragments.fragment_detail",
-                fragment_id=fragment_id
-            )
-        )
-
-    # Retrieve every other fragment as a possible candidate.
-    candidates = db.execute(
-        """
-        SELECT *
-        FROM manuscript_fragments
-        WHERE id <> ?
-        ORDER BY id
-        """,
-        (fragment_id,)
-    ).fetchall()
-
-    ranked = []
-
+        flash("The source image is missing. Edit this record and upload it again.","error")
+        return redirect(url_for("fragments.fragment_detail",fragment_id=fragment_id))
+    candidates=db.execute("SELECT * FROM manuscript_fragments WHERE id<>? ORDER BY id",(fragment_id,)).fetchall(); ranked=[]
     for candidate in candidates:
+        candidate_path=os.path.join(folder,candidate["image_filename"])
+        try: visual=similarity(source_path,candidate_path)
+        except (OSError,ValueError):
+            current_app.logger.warning("Skipping unreadable candidate fragment ID %s",candidate["id"]); continue
+        text=text_similarity(source["transcription"],candidate["transcription"]); score=combined_similarity(visual,text)
+        ranked.append((candidate,score,visual,text))
+    ranked.sort(key=lambda item:item[1],reverse=True)
+    try:
+        db.execute("DELETE FROM fragment_matches WHERE source_fragment_id=?",(fragment_id,))
+        for candidate,score,visual,text in ranked[:current_app.config.get("MAX_MATCH_CANDIDATES",10)]:
+            db.execute("""INSERT INTO fragment_matches(source_fragment_id,candidate_fragment_id,score,visual_score,text_score,method) VALUES(?,?,?,?,?,?)""",
+                (fragment_id,candidate["id"],score,visual,text,"64x64 edge descriptor; 70% visual + 30% text when available"))
+        db.commit()
+    except Exception:
+        db.rollback(); raise
+    flash(f"Compared {len(ranked)} candidate fragments. Results are suggestions and require expert review.","success")
+    return redirect(url_for("fragments.fragment_detail",fragment_id=fragment_id))
 
-        candidate_path = os.path.join(
-            current_app.config["UPLOAD_FOLDER"],
-            candidate["image_filename"]
-        )
+@fragments_bp.route("/matches/<int:match_id>/review",methods=["POST"])
+def review_match(match_id):
+    status=request.form.get("review_status",""); notes=request.form.get("review_notes","").strip()[:2000]
+    if status not in ("pending","accepted","rejected"): abort(400)
+    db=get_db(); match=db.execute("SELECT * FROM fragment_matches WHERE id=?",(match_id,)).fetchone()
+    if match is None: abort(404)
+    db.execute("UPDATE fragment_matches SET review_status=?,review_notes=? WHERE id=?",(status,notes,match_id)); db.commit()
+    flash("Research review decision saved.","success")
+    return redirect(url_for("fragments.fragment_detail",fragment_id=match["source_fragment_id"]))
 
-        if not os.path.isfile(candidate_path):
-            continue
+@fragments_bp.route("/export.csv")
+def export_csv():
+    rows=get_db().execute("SELECT id,title,fragment_identifier,fragment_type,collection_name,page_number,manuscript_reference,description,transcription,image_filename,created_at,updated_at FROM manuscript_fragments ORDER BY id").fetchall()
+    output=io.StringIO(newline=""); writer=csv.writer(output)
+    writer.writerow(["id","title","fragment_identifier","fragment_type","collection_name","page_number","manuscript_reference","description","transcription","image_filename","created_at","updated_at"])
+    for row in rows: writer.writerow([_csv_safe(v) for v in row])
+    return Response("\ufeff"+output.getvalue(),mimetype="text/csv; charset=utf-8",headers={"Content-Disposition":"attachment; filename=manuscript_fragments.csv"})
 
-        try:
-            score = similarity(
-                source_path,
-                candidate_path
-            )
-
-            ranked.append((candidate, score))
-
-        except Exception:
-            # Skip files that cannot be processed.
-            current_app.logger.exception(
-                "Could not compare fragment ID %s",
-                candidate["id"]
-            )
-            continue
-
-    # Sort candidates from highest to lowest similarity.
-    ranked.sort(
-        key=lambda item: item[1],
-        reverse=True
-    )
-
-    # Remove the previous matching results for this source.
-    db.execute(
-        """
-        DELETE FROM fragment_matches
-        WHERE source_fragment_id = ?
-        """,
-        (fragment_id,)
-    )
-
-    # Store the top 10 matching candidates.
-    for candidate, score in ranked[:10]:
-
-        db.execute(
-            """
-            INSERT OR REPLACE INTO fragment_matches (
-                source_fragment_id,
-                candidate_fragment_id,
-                score
-            )
-            VALUES (?, ?, ?)
-            """,
-            (
-                fragment_id,
-                candidate["id"],
-                score
-            )
-        )
-
-    db.commit()
-
-    flash(
-        f"Compared {len(ranked)} candidate fragments. "
-        "Review scores as preliminary suggestions.",
-        "success"
-    )
-
-    return redirect(
-        url_for(
-            "fragments.fragment_detail",
-            fragment_id=fragment_id
-        )
-    )
-
-# Uploaded image access
-
+@fragments_bp.route("/export/matches.csv")
+def export_matches():
+    rows=get_db().execute("""SELECT s.fragment_identifier source_id,c.fragment_identifier candidate_id,m.visual_score,m.text_score,m.score,m.review_status,m.review_notes,m.created_at FROM fragment_matches m JOIN manuscript_fragments s ON s.id=m.source_fragment_id JOIN manuscript_fragments c ON c.id=m.candidate_fragment_id ORDER BY m.score DESC""").fetchall()
+    output=io.StringIO(newline=""); writer=csv.writer(output); writer.writerow(["source_identifier","candidate_identifier","visual_score","text_score","combined_score","review_status","review_notes","created_at"])
+    for row in rows: writer.writerow([_csv_safe(v) for v in row])
+    return Response("\ufeff"+output.getvalue(),mimetype="text/csv; charset=utf-8",headers={"Content-Disposition":"attachment; filename=fragment_match_results.csv"})
 
 @fragments_bp.route("/uploads/<path:filename>")
 def uploaded_file(filename):
-
-    return send_from_directory(
-        current_app.config["UPLOAD_FOLDER"],
-        filename
-    )
+    return send_from_directory(current_app.config["UPLOAD_FOLDER"],filename)
