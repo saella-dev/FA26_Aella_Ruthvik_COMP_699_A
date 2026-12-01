@@ -1,29 +1,19 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Research workspace for cataloguing and comparing historical manuscript fragments.">
   <title>{% block title %}Manuscript Evidence Explorer{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
 <body>
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="{{ url_for('fragments.index') }}">Manuscript Evidence Explorer</a>
-      <nav><a href="{{ url_for('fragments.index') }}">Fragments</a>
-      <a class="nav-button" href="{{ url_for('fragments.new_fragment') }}">Add Fragment</a></nav>
-    </div>
-  </header>
-  <main class="container">
-    {% with messages = get_flashed_messages(with_categories=true) %}
-      {% if messages %}
-        {% for category, message in messages %}
-          <div class="alert {{ category }}">{{ message }}</div>
-        {% endfor %}
-      {% endif %}
-    {% endwith %}
-    {% block content %}{% endblock %}
-  </main>
-  <footer class="container footer">Local prototype · Flask · SQLite</footer>
-</body>
-</html>
+<header class="site-header"><div class="container header-inner">
+  <a class="brand" href="{{ url_for('fragments.index') }}"><span class="brand-mark">M</span><span>Manuscript <small>Evidence Explorer</small></span></a>
+  <nav aria-label="Main navigation"><a href="{{ url_for('fragments.index') }}">Collection</a><a href="{{ url_for('fragments.export_csv') }}">Export</a><a class="nav-button" href="{{ url_for('fragments.new_fragment') }}">＋ New fragment</a></nav>
+</div></header>
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}{% if messages %}<div class="flash-stack" role="status">{% for category,message in messages %}<div class="alert {{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}{% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="container footer"><span>Manuscript Evidence Explorer</span><span>Research prototype · Flask · SQLite</span><a href="{{ url_for('fragments.health') }}">System status</a></footer>
+</body></html>
