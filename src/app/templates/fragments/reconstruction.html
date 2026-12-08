@@ -1,0 +1,17 @@
+{% extends 'base.html' %}
+{% block title %}Reconstruction workspace{% endblock %}
+{% block content %}
+<h1>Reconstruction workspace</h1>
+<p>Manual alignment is a research hypothesis, not proof of a historical join.</p>
+<div class="reconstruction-pair">{% for f in (a,b) %}<div class="panel"><h2>{{ f.title }}</h2><img src="{{ url_for('fragments.uploaded_file',filename=f.image_filename) }}" alt="{{ f.title }}"></div>{% endfor %}</div>
+<form method="post" class="panel form-stack" id="alignment">
+<canvas id="preview" width="900" height="500" aria-label="Alignment preview"></canvas>
+<label>Horizontal offset (pixels)<input name="x" type="number" min="-1800" max="1800" value="400" required></label>
+<label>Vertical offset (pixels)<input name="y" type="number" min="-1800" max="1800" value="0" required></label>
+<label>Counterclockwise rotation (degrees)<input name="angle" type="number" min="-180" max="180" value="0" required></label>
+<label>Evidence notes<textarea name="notes" maxlength="2000"></textarea></label>
+<button>Save and download PNG</button></form>
+<h2>Saved reconstructions</h2>
+{% for r in records %}<p><a href="{{ url_for('workspace.saved',record_id=r.id) }}">Download #{{ r.id }}</a> · {{ r.created_at }} · {{ r.notes }}</p>{% else %}<p>No saved reconstructions.</p>{% endfor %}
+<script src="{{ url_for('static',filename='js/reconstruction.js') }}" defer></script>
+{% endblock %}
