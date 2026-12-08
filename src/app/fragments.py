@@ -178,10 +178,11 @@ def find_matches(fragment_id):
         ranked.append((candidate,score,visual,text))
     ranked.sort(key=lambda item:item[1],reverse=True)
     try:
+        reviews = {r["candidate_fragment_id"]: (r["review_status"], r["review_notes"]) for r in db.execute("SELECT * FROM fragment_matches WHERE source_fragment_id=?", (fragment_id,))}
         db.execute("DELETE FROM fragment_matches WHERE source_fragment_id=?",(fragment_id,))
         for candidate,score,visual,text in ranked[:current_app.config.get("MAX_MATCH_CANDIDATES",10)]:
-            db.execute("""INSERT INTO fragment_matches(source_fragment_id,candidate_fragment_id,score,visual_score,text_score,method) VALUES(?,?,?,?,?,?)""",
-                (fragment_id,candidate["id"],score,visual,text,"64x64 edge descriptor; 70% visual + 30% text when available"))
+            db.execute("""INSERT INTO fragment_matches(source_fragment_id,candidate_fragment_id,score,visual_score,text_score,method,review_status,review_notes) VALUES(?,?,?,?,?,?,?,?)""",
+                (fragment_id,candidate["id"],score,visual,text,"64x64 edge descriptor; 70% visual + 30% text when available", *reviews.get(candidate["id"], ("pending", None))))
         db.commit()
     except Exception:
         db.rollback(); raise
