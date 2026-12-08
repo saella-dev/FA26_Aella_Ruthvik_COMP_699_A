@@ -1,0 +1,5 @@
+{% extends 'base.html' %}
+{% block title %}Matching evaluation{% endblock %}
+{% block content %}<h1>Matching evaluation</h1><p>Register independently known pairs, then run candidate matching for each source. A source without a ranking counts as a miss.</p>
+<form method="post" class="panel form-stack">{% for field in ('source','candidate') %}<label>{{ field|title }}<select name="{{ field }}" required>{% for f in fragments %}<option value="{{ f.id }}">{{ f.fragment_identifier }} — {{ f.title }}</option>{% endfor %}</select></label>{% endfor %}<button>Add known pair</button></form>
+<h2>Top-K hit rate</h2><p>{{ count }} labelled source fragments.</p><table><thead><tr><th>K</th><th>Hit rate</th></tr></thead><tbody>{% for k,v in metrics.items() %}<tr><td>{{ k }}</td><td>{{ '%.1f%%'|format(v*100) if v is not none else 'No labelled data' }}</td></tr>{% endfor %}</tbody></table>{% endblock %}
