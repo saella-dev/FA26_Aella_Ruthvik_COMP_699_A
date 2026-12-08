@@ -30,11 +30,17 @@ CREATE TABLE IF NOT EXISTS fragment_matches (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source_fragment_id, candidate_fragment_id)
 );
-CREATE INDEX IF NOT EXISTS idx_fragments_type ON manuscript_fragments(fragment_type);
-CREATE INDEX IF NOT EXISTS idx_fragments_collection ON manuscript_fragments(collection_name);
-CREATE INDEX IF NOT EXISTS idx_matches_source_score ON fragment_matches(source_fragment_id, score DESC);
-CREATE INDEX IF NOT EXISTS idx_fragments_created ON manuscript_fragments(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_fragments_identifier ON manuscript_fragments(fragment_identifier);
+CREATE TABLE IF NOT EXISTS reconstructions (
+ id INTEGER PRIMARY KEY, source_id INTEGER REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
+ candidate_id INTEGER REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
+ x INTEGER NOT NULL, y INTEGER NOT NULL, angle INTEGER NOT NULL, notes TEXT, png BLOB NOT NULL,
+ created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS known_pairs (
+ source_id INTEGER REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
+ candidate_id INTEGER REFERENCES manuscript_fragments(id) ON DELETE CASCADE,
+ PRIMARY KEY(source_id,candidate_id)
+);
 """
 
 def get_db():
@@ -72,6 +78,12 @@ def init_db():
     for col, sql in match_migrations.items():
         if col not in match_cols:
             db.execute(sql)
+    db.executescript("""CREATE INDEX IF NOT EXISTS idx_fragments_type ON manuscript_fragments(fragment_type);
+CREATE INDEX IF NOT EXISTS idx_fragments_collection ON manuscript_fragments(collection_name);
+CREATE INDEX IF NOT EXISTS idx_matches_source_score ON fragment_matches(source_fragment_id, score DESC);
+CREATE INDEX IF NOT EXISTS idx_fragments_created ON manuscript_fragments(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fragments_identifier ON manuscript_fragments(fragment_identifier);
+""")
     db.commit()
 
 def close_db(_error=None):
