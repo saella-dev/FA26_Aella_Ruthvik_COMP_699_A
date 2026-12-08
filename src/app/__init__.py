@@ -3,6 +3,8 @@ from flask import Flask
 from config import Config
 from .database import init_app, init_db
 from .fragments import fragments_bp
+from .reconstruction import workspace_bp
+from .evaluation import evaluation_bp
 
 def create_app(test_config=None):
     app = Flask(__name__, instance_relative_config=True)
@@ -19,6 +21,8 @@ def create_app(test_config=None):
 
     init_app(app)
     app.register_blueprint(fragments_bp)
+    app.register_blueprint(workspace_bp)
+    app.register_blueprint(evaluation_bp)
 
     with app.app_context():
         init_db()
