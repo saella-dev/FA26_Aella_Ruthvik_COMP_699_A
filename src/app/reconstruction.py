@@ -1,4 +1,5 @@
 import io
+import base64
 import os
 from PIL import Image, ImageOps
 from flask import Blueprint, request, render_template, abort, current_app, send_file, redirect, url_for
@@ -31,6 +32,8 @@ def reconstruct(source, candidate):
     a, b = [db.execute('SELECT * FROM manuscript_fragments WHERE id=?', (i,)).fetchone() for i in (source, candidate)]
     if not a or not b or source == candidate:
         abort(404)
+    preview = None
+    values = {'x': 400, 'y': 0, 'angle': 0, 'notes': ''}
     if request.method == 'POST':
         try:
             x, y, angle = [int(request.form[k]) for k in ('x', 'y', 'angle')]
@@ -39,11 +42,15 @@ def reconstruct(source, candidate):
             png = compose(*(os.path.join(current_app.config['UPLOAD_FOLDER'], r['image_filename']) for r in (a,b)), x,y,angle)
         except (ValueError, KeyError, OSError):
             abort(400)
-        cur = db.execute('INSERT INTO reconstructions(source_id,candidate_id,x,y,angle,notes,png) VALUES(?,?,?,?,?,?,?)', (source,candidate,x,y,angle,request.form.get('notes','')[:2000],png))
-        db.commit()
-        return redirect(url_for('workspace.saved', record_id=cur.lastrowid))
+        values = dict(x=x, y=y, angle=angle, notes=request.form.get('notes','')[:2000])
+        if request.form.get('action') == 'preview':
+            preview = base64.b64encode(png).decode('ascii')
+        else:
+            cur = db.execute('INSERT INTO reconstructions(source_id,candidate_id,x,y,angle,notes,png) VALUES(?,?,?,?,?,?,?)', (source,candidate,x,y,angle,values['notes'],png))
+            db.commit()
+            return redirect(url_for('workspace.saved', record_id=cur.lastrowid))
     records = db.execute('SELECT id,notes,created_at FROM reconstructions WHERE source_id=? AND candidate_id=? ORDER BY id DESC',(source,candidate)).fetchall()
-    return render_template('fragments/reconstruction.html', a=a,b=b,records=records)
+    return render_template('fragments/reconstruction.html', a=a,b=b,records=records, preview=preview, values=values)
 
 
 @workspace_bp.get('/reconstructions/<int:record_id>')

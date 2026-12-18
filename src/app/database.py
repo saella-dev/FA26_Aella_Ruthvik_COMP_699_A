@@ -70,6 +70,9 @@ def init_db():
 
     match_cols = {r["name"] for r in db.execute("PRAGMA table_info(fragment_matches)")}
     match_migrations = {
+        "metadata_score": "ALTER TABLE fragment_matches ADD COLUMN metadata_score REAL",
+        "shared_keywords": "ALTER TABLE fragment_matches ADD COLUMN shared_keywords TEXT",
+        "page_score": "ALTER TABLE fragment_matches ADD COLUMN page_score REAL",
         "visual_score": "ALTER TABLE fragment_matches ADD COLUMN visual_score REAL",
         "text_score": "ALTER TABLE fragment_matches ADD COLUMN text_score REAL",
         "review_status": "ALTER TABLE fragment_matches ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending'",

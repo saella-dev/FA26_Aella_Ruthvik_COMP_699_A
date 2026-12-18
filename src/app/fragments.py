@@ -9,7 +9,7 @@ from flask import (Blueprint, current_app, flash, redirect, render_template, req
                    url_for, send_from_directory, abort, Response, jsonify)
 from PIL import Image, UnidentifiedImageError
 from .database import get_db
-from .matching import similarity, text_similarity, combined_similarity
+from .matching import similarity, text_similarity, combined_similarity, metadata_evidence, weighted_score
 
 fragments_bp = Blueprint("fragments", __name__)
 CATEGORIES = ("complete", "paired", "orphan")
@@ -122,7 +122,13 @@ def new_fragment():
 def fragment_detail(fragment_id):
     fragment = _fragment_or_404(fragment_id); db=get_db()
     matches = db.execute("""SELECT m.*, f.title, f.fragment_identifier, f.image_filename, f.fragment_type FROM fragment_matches m JOIN manuscript_fragments f ON f.id=m.candidate_fragment_id WHERE m.source_fragment_id=? ORDER BY m.score DESC""", (fragment_id,)).fetchall()
-    return render_template("fragments/detail.html", fragment=fragment, matches=matches)
+    dimensions = None
+    try:
+        with Image.open(os.path.join(current_app.config['UPLOAD_FOLDER'], fragment['image_filename'])) as im:
+            dimensions = im.size
+    except (OSError, ValueError):
+        pass
+    return render_template("fragments/detail.html", fragment=fragment, matches=matches, dimensions=dimensions)
 
 @fragments_bp.route("/fragments/<int:fragment_id>/edit", methods=["GET", "POST"])
 def edit_fragment(fragment_id):
@@ -152,6 +158,10 @@ def edit_fragment(fragment_id):
     flash("Fragment details updated.","success")
     return redirect(url_for("fragments.fragment_detail",fragment_id=fragment_id))
 
+@fragments_bp.get("/fragments/<int:fragment_id>/delete")
+def confirm_delete(fragment_id):
+    return render_template("fragments/delete.html", fragment=_fragment_or_404(fragment_id))
+
 @fragments_bp.route("/fragments/<int:fragment_id>/delete", methods=["POST"])
 def delete_fragment(fragment_id):
     row=_fragment_or_404(fragment_id); db=get_db()
@@ -168,21 +178,31 @@ def find_matches(fragment_id):
     if not os.path.isfile(source_path):
         flash("The source image is missing. Edit this record and upload it again.","error")
         return redirect(url_for("fragments.fragment_detail",fragment_id=fragment_id))
+    try:
+        weights = tuple(float(request.form.get(k, default)) for k,default in [('visual_weight',60),('text_weight',30),('metadata_weight',10)])
+        if not all(math.isfinite(w) and 0 <= w <= 100 for w in weights) or not any(weights):
+            raise ValueError
+    except ValueError:
+        flash("Enter weights between 0 and 100, with at least one positive weight.", "error")
+        return redirect(url_for("fragments.fragment_detail",fragment_id=fragment_id))
     candidates=db.execute("SELECT * FROM manuscript_fragments WHERE id<>? ORDER BY id",(fragment_id,)).fetchall(); ranked=[]
     for candidate in candidates:
         candidate_path=os.path.join(folder,candidate["image_filename"])
         try: visual=similarity(source_path,candidate_path)
         except (OSError,ValueError):
             current_app.logger.warning("Skipping unreadable candidate fragment ID %s",candidate["id"]); continue
-        text=text_similarity(source["transcription"],candidate["transcription"]); score=combined_similarity(visual,text)
-        ranked.append((candidate,score,visual,text))
+        text=text_similarity(source["transcription"],candidate["transcription"])
+        metadata, keywords, page = metadata_evidence(source,candidate)
+        score=weighted_score((visual,text,metadata),weights)
+        if score is not None:
+            ranked.append((candidate,score,visual,text,metadata,keywords,page))
     ranked.sort(key=lambda item:item[1],reverse=True)
     try:
         reviews = {r["candidate_fragment_id"]: (r["review_status"], r["review_notes"]) for r in db.execute("SELECT * FROM fragment_matches WHERE source_fragment_id=?", (fragment_id,))}
         db.execute("DELETE FROM fragment_matches WHERE source_fragment_id=?",(fragment_id,))
-        for candidate,score,visual,text in ranked[:current_app.config.get("MAX_MATCH_CANDIDATES",10)]:
-            db.execute("""INSERT INTO fragment_matches(source_fragment_id,candidate_fragment_id,score,visual_score,text_score,method,review_status,review_notes) VALUES(?,?,?,?,?,?,?,?)""",
-                (fragment_id,candidate["id"],score,visual,text,"64x64 edge descriptor; 70% visual + 30% text when available", *reviews.get(candidate["id"], ("pending", None))))
+        for candidate,score,visual,text,metadata,keywords,page in ranked[:current_app.config.get("MAX_MATCH_CANDIDATES",10)]:
+            db.execute("""INSERT INTO fragment_matches(source_fragment_id,candidate_fragment_id,score,visual_score,text_score,metadata_score,shared_keywords,page_score,method,review_status,review_notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (fragment_id,candidate["id"],score,visual,text,metadata,keywords,page,f"Visual/text/metadata weights: {weights}; available evidence normalized", *reviews.get(candidate["id"], ("pending", None))))
         db.commit()
     except Exception:
         db.rollback(); raise
